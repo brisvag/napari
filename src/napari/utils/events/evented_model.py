@@ -81,6 +81,7 @@ class EventedMetaclass(ModelMetaclass):
         # in EventedModel.__setattr__ and create events
         # Current implementation ignores properties defined in mixins
         cls.__properties__ = {**getattr(cls, '__properties__', {})}
+        cls.__value_getter__ = {**getattr(cls, '__value_getter__', {})}
         for name, attr in namespace.items():
             if name in non_evented_properties:
                 continue
@@ -97,6 +98,14 @@ class EventedMetaclass(ModelMetaclass):
                     cls.__eq_operators__[name] = pick_equality_operator(
                         attr.fget.__annotations__['return']
                     )
+                if (
+                    hasattr(attr, 'fget')
+                    and hasattr(attr.fget, '__deprecated__')
+                    and hasattr(attr.fget, '__wrapped__')
+                ):
+                    # it now unwrap single level.
+                    # if we want full chain, we can use inspect.unwrap(attr.fget)
+                    cls.__value_getter__[name] = attr.fget.__wrapped__
 
         # to allow simpler configurtion, the `properties_dependence` config
         # allows any collection of strings, but we convert it to a set here for consistency
@@ -239,6 +248,9 @@ class EventedModel(BaseModel, metaclass=EventedMetaclass):
     # when field is changed, an event for dependent properties will be emitted.
     __field_dependents__: ClassVar[dict[str, set[str]]]
     __eq_operators__: ClassVar[dict[str, Callable[[Any, Any], bool]]]
+    __value_getter__: ClassVar[dict[str, Callable[['EventedModel'], Any]]]
+    # mapping to hold the getter that do not trigger deprecation warnings
+    # for deprecated properties
     _changes_queue: dict[str, Any] = PrivateAttr(default_factory=dict)
     _primary_changes: dict[str, None] = PrivateAttr(default_factory=dict)
     _delay_check_semaphore: int = PrivateAttr(0)
@@ -285,6 +297,12 @@ class EventedModel(BaseModel, metaclass=EventedMetaclass):
         # us to use `validate_all = True`
         self._reset_event_source()
 
+    def _get_field_attribute_value(self, name: str) -> Any:
+        """Get the value of a field or property without triggering deprecation warnings."""
+        if name in self.__value_getter__:
+            return self.__value_getter__[name](self)
+        return getattr(self, name, object())
+
     def _super_setattr_(self, name: str, value: Any) -> None:
         # pydantic will raise a ValueError if extra fields are not allowed
         # so we first check to see if this field is a property
@@ -304,7 +322,7 @@ class EventedModel(BaseModel, metaclass=EventedMetaclass):
 
         Returns True if data changed, else False. Return current value.
         """
-        new_value = getattr(self, name, object())
+        new_value = self._get_field_attribute_value(name)
         # Equal-valued children still have distinct event emitters, so replacing
         # one must notify listeners without changing model value equality.
         if isinstance(new_value, EventedModel) or isinstance(
@@ -411,11 +429,11 @@ class EventedModel(BaseModel, metaclass=EventedMetaclass):
         ]
 
         if name not in self._changes_queue:
-            self._changes_queue[name] = getattr(self, name, object())
+            self._changes_queue[name] = self._get_field_attribute_value(name)
 
         for dep in dep_with_callbacks:
             if dep not in self._changes_queue:
-                self._changes_queue[dep] = getattr(self, dep, object())
+                self._changes_queue[dep] = self._get_field_attribute_value(dep)
 
         # set value using original setter
         with getattr(self.events, name).blocker():
